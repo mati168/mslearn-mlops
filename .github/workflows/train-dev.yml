@@ -2,6 +2,12 @@ name: Train model in dev
 
 on:
   workflow_dispatch:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'src/train-model-parameters.py'
+      - 'src/job.yml'
 
 permissions:
   contents: read
@@ -45,31 +51,43 @@ jobs:
           echo "resource_group=$RG_NAME" >> "$GITHUB_OUTPUT"
           echo "workspace=$WS_NAME" >> "$GITHUB_OUTPUT"
 
-      - name: Run training job in dev and capture logs
+      - name: Run training job in dev
         id: train
         run: |
-          JOB_NAME="diabetes-train-dev-${{ github.run_id }}"
+          JOB_NAME="diabetes-train-dev-${{ github.run_id }}-${{ github.run_attempt }}"
           echo "Running Azure ML job: $JOB_NAME"
           az ml job create \
             -f src/job.yml \
             --name "$JOB_NAME" \
             --set inputs.training_data.path=azureml:diabetes-dev-folder@latest \
-            --stream | tee training_output.log
+            --query name -o tsv
+          echo "job_name=$JOB_NAME" >> "$GITHUB_OUTPUT"
 
-      - name: Extract dev metrics from logs
-        id: parse-metrics
+      - name: Wait for dev training job
         run: |
-          if [ ! -f training_output.log ]; then
-            echo "No training_output.log found to parse metrics." >&2
-            exit 1
-          fi
+          JOB_NAME="${{ steps.train.outputs.job_name }}"
+          while true; do
+            STATUS=$(az ml job show --name "$JOB_NAME" --query status -o tsv)
+            echo "Status: $STATUS"
+            case "$STATUS" in
+              Completed) break ;;
+              Failed|Canceled|NotResponding) exit 1 ;;
+            esac
+            sleep 30
+          done
 
-          ACC=$(grep -o "Accuracy: .*" training_output.log | tail -n 1 | awk '{print $2}') || true
-          AUC=$(grep -o "AUC: .*" training_output.log | tail -n 1 | awk '{print $2}') || true
-
+      - name: Extract dev metrics from output artifact
+        id: parse-metrics
+        continue-on-error: true
+        run: |
+          JOB_NAME="${{ steps.train.outputs.job_name }}"
+          mkdir -p downloaded-job
+          az ml job download --name "$JOB_NAME" --output-name metrics_output --download-path downloaded-job
+          METRICS_FILE=$(find downloaded-job -name metrics.json | head -n 1)
+          ACC=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['accuracy'])" "$METRICS_FILE")
+          AUC=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1]))['auc'])" "$METRICS_FILE")
           echo "Dev accuracy: $ACC"
           echo "Dev AUC: $AUC"
-
           echo "dev_accuracy=$ACC" >> "$GITHUB_OUTPUT"
           echo "dev_auc=$AUC" >> "$GITHUB_OUTPUT"
 
